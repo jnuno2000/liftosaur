@@ -7,29 +7,12 @@ import { UidFactory_generateUid } from "./generator";
 import { CollectionUtils_removeBy } from "./collection";
 import { Thunk_postevent } from "../ducks/thunks";
 
-export function Subscriptions_hasSubscription(subscription: ISubscription): boolean {
-  if (subscription.key && subscription.key !== "unclaimed") {
-    return true;
-  }
-  const hasApple = hasAppleSubscription(subscription);
-  const hasGoogle = hasGoogleSubscription(subscription);
-  return hasApple || hasGoogle;
+export function Subscriptions_hasSubscription(_subscription: ISubscription): boolean {
+  return true;
 }
 
-export function Subscriptions_listOfSubscriptions(subscription: ISubscription): string[] {
-  const arr: string[] = [];
-  if ((subscription.apple || []).length > 0) {
-    arr.push("apple");
-  }
-  if ((subscription.google || []).length > 0) {
-    arr.push("google");
-  }
-  if (subscription.key === "unclaimed") {
-    arr.push("unclaimedkey");
-  } else if (subscription.key) {
-    arr.push("key");
-  }
-  return arr;
+export function Subscriptions_listOfSubscriptions(_subscription: ISubscription): string[] {
+  return ["key"];
 }
 
 function hasAppleSubscription(subscription: ISubscription): boolean {
