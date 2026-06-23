@@ -1,0 +1,130 @@
+name: Android Release APK
+
+on:
+  push:
+    tags:
+      - "android-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create (e.g. android-v125.0)"
+        required: true
+        default: "android-v125.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Install Android SDK, NDK and CMake
+        run: |
+          export ANDROID_HOME="$HOME/android-sdk"
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          cd "$ANDROID_HOME/cmdline-tools"
+          curl -fsSL -o clt.zip https://dl.google.com/android/repository/commandlinetools-linux-15641748_latest.zip
+          unzip -q clt.zip && rm clt.zip
+          mv cmdline-tools latest
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platform-tools" "platforms;android-36" "build-tools;36.0.0" \
+            "ndk;27.1.12297006" "cmake;3.22.1"
+          echo "sdk.dir=$ANDROID_HOME" > "$GITHUB_WORKSPACE/android/local.properties"
+          {
+            echo "ANDROID_HOME=$ANDROID_HOME"
+            echo "ANDROID_SDK_ROOT=$ANDROID_HOME"
+          } >> "$GITHUB_ENV"
+
+      - name: Install JS dependencies
+        run: npm ci
+
+      - name: Generate codegen sources
+        run: |
+          npm run build:theme
+          npm run build:markdown
+          npm run build:programs
+          npm run build:exercises
+
+      - name: Work around hardcoded macOS node path in gradle.properties
+        run: |
+          sudo mkdir -p /opt/homebrew/bin
+          sudo ln -sf "$(which node)" /opt/homebrew/bin/node
+
+      - name: Mirror TikTok SDK locally (avoids bytedance rate-limit 403)
+        run: |
+          BASE=https://artifact.bytedance.com/repository/AwemeOpenSDK/com/tiktok/open/sdk
+          ROOT="$HOME/local-maven/com/tiktok/open/sdk"
+          for m in tiktok-open-sdk-core tiktok-open-sdk-share; do
+            d="$ROOT/$m/2.3.0"; mkdir -p "$d"
+            for ext in pom aar; do
+              curl -fsSL --retry 3 -o "$d/$m-2.3.0.$ext" "$BASE/$m/2.3.0/$m-2.3.0.$ext"
+            done
+          done
+          mkdir -p "$HOME/.gradle"
+          printf 'allprojects { repositories { maven { url "file://%s/local-maven" } } }\n' "$HOME" > "$HOME/.gradle/init.gradle"
+
+      - name: Generate self-signed keystore
+        run: |
+          keytool -genkeypair -v \
+            -keystore "$GITHUB_WORKSPACE/android/app/release.keystore" \
+            -alias android -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass diploma -keypass diploma \
+            -dname "CN=Liftosaur Test, OU=Dev, O=Liftosaur, L=NA, ST=NA, C=US"
+          printf 'storeFile=%s/android/app/release.keystore\nstorePassword=diploma\nkeyAlias=android\nkeyPassword=diploma\n' \
+            "$GITHUB_WORKSPACE" > "$GITHUB_WORKSPACE/android/keystore.properties"
+
+      - name: Build release APK (arm64-v8a, self-contained)
+        env:
+          DISABLE_OTA: "true"
+        run: |
+          cd android
+          ./gradlew assembleRelease \
+            -PreactNativeArchitectures=arm64-v8a \
+            -Dorg.gradle.java.installations.auto-download=false \
+            --no-daemon --stacktrace
+
+      - name: Stage APK with descriptive name
+        run: |
+          cp android/app/build/outputs/apk/release/app-release.apk "liftosaur-${TAG}-arm64-v8a.apk"
+          sha256sum "liftosaur-${TAG}-arm64-v8a.apk"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s\n' \
+            'Self-signed **arm64-v8a** release APK for sideloading/testing.' \
+            '' \
+            '- Not Play Store-valid (signed with an ephemeral key generated in CI).' \
+            '- Self-contained build, OTA disabled. versionCode 125 / versionName 125.0.' \
+            '- Install: `adb install -r liftosaur-*.apk`' > release-notes.md
+          gh release create "$TAG" liftosaur-*.apk \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Liftosaur Android $TAG" \
+            --prerelease \
+            --notes-file release-notes.md \
+            || gh release upload "$TAG" liftosaur-*.apk --clobber
